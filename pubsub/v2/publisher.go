@@ -56,7 +56,7 @@ const (
 const (
 	defaultHedgingDelay     time.Duration = 1 * time.Second
 	defaultHedgingRatio     float64       = 0.1
-	defaultMaxHedgingTokens float64       = 25
+	defaultMaxHedgingTokens float64       = 50
 )
 
 // ErrOversizedMessage indicates that a message's size exceeds MaxPublishRequestBytes.
@@ -286,17 +286,12 @@ func (c *Client) Publisher(topicNameOrID string) *Publisher {
 }
 
 func newPublisher(c *Client, name string) *Publisher {
-	var maxTokens float64 = defaultMaxHedgingTokens
-	if DefaultPublishSettings.HedgingSettings != nil && DefaultPublishSettings.HedgingSettings.MaxTokens > 0 {
-		maxTokens = DefaultPublishSettings.HedgingSettings.MaxTokens
-	}
-
 	return &Publisher{
 		c:                  c,
 		name:               name,
 		PublishSettings:    DefaultPublishSettings,
 		enableTracing:      c.enableTracing,
-		hedgingTokenBucket: maxTokens,
+		hedgingTokenBucket: 0.0,
 	}
 }
 
@@ -842,18 +837,8 @@ func (t *Publisher) publishMessageBundle(ctx context.Context, bms []*bundledMess
 					t.replenishHedgingTokens()
 				}
 			default:
-				// Main attempt failed or delayed; wait for a winning hedged attempt if one succeeds
-				select {
-				case winner := <-resCh:
-					res = winner.res
-					err = winner.err
-					if err == nil {
-						t.replenishHedgingTokens()
-					}
-				default:
-					res = r
-					err = e
-				}
+				res = r
+				err = e
 			}
 		} else {
 			// regular publish without hedging

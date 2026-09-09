@@ -507,6 +507,7 @@ func TestPublishHedging(t *testing.T) {
 	publisher.PublishSettings.HedgingSettings = &HedgingSettings{
 		Delay: 10 * time.Millisecond,
 	}
+	publisher.hedgingTokenBucket = 50
 
 	srv.SetAutoPublishResponse(false)
 	for i := 0; i < 10; i++ {
@@ -557,6 +558,7 @@ func TestPublishDynamicMultiHedging(t *testing.T) {
 	publisher.PublishSettings.HedgingSettings = &HedgingSettings{
 		Delay: 10 * time.Millisecond,
 	}
+	publisher.hedgingTokenBucket = 50
 
 	srv.SetAutoPublishResponse(false)
 	for i := 0; i < 10; i++ {

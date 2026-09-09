@@ -324,6 +324,7 @@ func TestTrace_PublishHedgedSpan(t *testing.T) {
 		MaxTokens:   50,
 		RefillRatio: 0.1,
 	}
+	publisher.hedgingTokenBucket = 50
 
 	r := publisher.Publish(ctx, m)
 	_, err = r.Get(ctx)
