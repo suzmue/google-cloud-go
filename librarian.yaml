@@ -40,6 +40,7 @@ default:
   tag_format: '{name}/v{version}'
   go:
     toolchain: go1.26.0
+    tools_toolchain: go1.27.4
     default_enabled_generator_features:
       - F_open_telemetry_attributes
 libraries:
