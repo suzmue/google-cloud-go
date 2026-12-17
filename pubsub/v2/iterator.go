@@ -1235,15 +1235,24 @@ func maxDuration(x, y time.Duration) time.Duration {
 const (
 	transientErrStringPrefix     = "TRANSIENT_"
 	permanentInvalidAckErrString = "PERMANENT_FAILURE_INVALID_ACK_ID"
+	exactlyOnceAckIDFailure      = "EXACTLY_ONCE_ACKID_FAILURE"
+	pubsubErrorDomain            = "pubsub.googleapis.com"
 )
 
-// extracts information from an API error for exactly once delivery's ack/modack err responses.
+// extractMetadata extracts the gRPC status and per-ackID ErrorInfo metadata
+// from an API error for exactly-once delivery ack/modack responses.
 func extractMetadata(err error) (*status.Status, map[string]string) {
-	apiErr, ok := apierror.FromError(err)
-	if ok {
-		return apiErr.GRPCStatus(), apiErr.Metadata()
+	if err == nil {
+		return nil, nil
 	}
-	return nil, nil
+	if apiErr, ok := apierror.FromError(err); ok && apiErr.GRPCStatus() != nil {
+		var md map[string]string
+		if apiErr.Reason() == exactlyOnceAckIDFailure && apiErr.Domain() == pubsubErrorDomain {
+			md = apiErr.Metadata()
+		}
+		return apiErr.GRPCStatus(), md
+	}
+	return status.FromContextError(err), nil
 }
 
 // processResults processes AckResults by referring to errorStatus and errorsByAckID.
@@ -1271,7 +1280,7 @@ func processResults(errorStatus *status.Status, ackResMap map[string]*AckResult,
 			}
 		} else if errorStatus != nil && contains(errorStatus.Code(), exactlyOnceDeliveryTemporaryRetryErrors) {
 			retryResults[ackID] = ar
-		} else if errorStatus != nil {
+		} else if errorStatus != nil && errorStatus.Code() != codes.OK {
 			// Other gRPC errors are not retried.
 			switch errorStatus.Code() {
 			case codes.PermissionDenied:

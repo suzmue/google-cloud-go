@@ -29,7 +29,10 @@ import (
 	"cloud.google.com/go/internal/testutil"
 	pb "cloud.google.com/go/pubsub/v2/apiv1/pubsubpb"
 	"cloud.google.com/go/pubsub/v2/pstest"
+	"github.com/google/go-cmp/cmp"
+	"github.com/googleapis/gax-go/v2/apierror"
 	"google.golang.org/api/option"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -642,6 +645,19 @@ func TestExactlyOnceProcessRequests(t *testing.T) {
 		}
 	})
 
+	t.Run("OKStatus", func(t *testing.T) {
+		r := ipubsub.NewAckResult()
+		completed, retry := processResults(status.New(codes.OK, ""), map[string]*AckResult{"ackID1": r}, nil)
+		compareCompletedRetryLengths(t, completed, retry, 1, 0)
+		s, err := r.Get(ctx)
+		if err != nil {
+			t.Errorf("AckResult err = %v, want nil", err)
+		}
+		if s != AcknowledgeStatusSuccess {
+			t.Errorf("AckResult status = %v, want AcknowledgeStatusSuccess", s)
+		}
+	})
+
 	t.Run("PermanentErrorInvalidAckID", func(t *testing.T) {
 		r := ipubsub.NewAckResult()
 		ackReqMap := map[string]*AckResult{
@@ -797,6 +813,81 @@ func TestExactlyOnceProcessRequests(t *testing.T) {
 			compareCompletedRetryLengths(t, completed, retry, 0, 1)
 		}
 	})
+}
+
+func TestExtractMetadata(t *testing.T) {
+	mustStatusWithInfo := func(code codes.Code, msg string, info *errdetails.ErrorInfo) error {
+		t.Helper()
+		st, err := status.New(code, msg).WithDetails(info)
+		if err != nil {
+			t.Fatalf("WithDetails failed: %v", err)
+		}
+		return st.Err()
+	}
+
+	wantEODMD := map[string]string{"ackID1": "TRANSIENT_FAILURE_ACK_ID"}
+	eodErr := mustStatusWithInfo(codes.Unavailable, "temporary failure", &errdetails.ErrorInfo{
+		Reason:   exactlyOnceAckIDFailure,
+		Domain:   pubsubErrorDomain,
+		Metadata: wantEODMD,
+	})
+	wrappedEODErr, ok := apierror.FromError(eodErr)
+	if !ok {
+		t.Fatal("apierror.FromError failed on eodErr")
+	}
+	nonEODErr := mustStatusWithInfo(codes.PermissionDenied, "denied", &errdetails.ErrorInfo{
+		Reason:   "IAM_PERMISSION_DENIED",
+		Domain:   "iam.googleapis.com",
+		Metadata: map[string]string{"permission": "pubsub.subscriptions.consume"},
+	})
+	wrongDomainErr := mustStatusWithInfo(codes.Unavailable, "temporary failure", &errdetails.ErrorInfo{
+		Reason:   exactlyOnceAckIDFailure,
+		Domain:   "other.googleapis.com",
+		Metadata: wantEODMD,
+	})
+
+	tests := []struct {
+		name     string
+		err      error
+		wantCode codes.Code
+		wantNil  bool
+		wantMD   map[string]string
+	}{
+		{name: "NilError", err: nil, wantNil: true},
+		{name: "EODErrorInfo", err: eodErr, wantCode: codes.Unavailable, wantMD: wantEODMD},
+		{name: "WrappedAPIErrorEODErrorInfo", err: wrappedEODErr, wantCode: codes.Unavailable, wantMD: wantEODMD},
+		{name: "GoWrappedGRPCStatusEODErrorInfo", err: fmt.Errorf("rpc failed: %w", eodErr), wantCode: codes.Unavailable, wantMD: wantEODMD},
+		{name: "GoWrappedAPIErrorEODErrorInfo", err: fmt.Errorf("rpc failed: %w", wrappedEODErr), wantCode: codes.Unavailable, wantMD: wantEODMD},
+		{name: "APIErrorWithNilGRPCStatus", err: &apierror.APIError{}, wantCode: codes.Unknown},
+		{name: "NonEODErrorInfoIgnored", err: nonEODErr, wantCode: codes.PermissionDenied},
+		{name: "WrongDomainErrorInfoIgnored", err: wrongDomainErr, wantCode: codes.Unavailable},
+		{name: "GRPCStatusWithoutDetails", err: status.Error(codes.Internal, "internal"), wantCode: codes.Internal},
+		{name: "RawContextDeadlineExceeded", err: context.DeadlineExceeded, wantCode: codes.DeadlineExceeded},
+		{name: "WrappedContextDeadlineExceeded", err: fmt.Errorf("sleep interrupted: %w", context.DeadlineExceeded), wantCode: codes.DeadlineExceeded},
+		{name: "RawContextCanceled", err: context.Canceled, wantCode: codes.Canceled},
+		{name: "PlainNonGRPCError", err: errors.New("unexpected transport error"), wantCode: codes.Unknown},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			st, md := extractMetadata(tc.err)
+			if tc.wantNil {
+				if st != nil || md != nil {
+					t.Fatalf("extractMetadata(%v) = (%v, %v), want (nil, nil)", tc.err, st, md)
+				}
+				return
+			}
+			if st == nil {
+				t.Fatalf("extractMetadata(%v): got nil status, want code %v", tc.err, tc.wantCode)
+			}
+			if st.Code() != tc.wantCode {
+				t.Errorf("extractMetadata(%v) status code = %v, want %v", tc.err, st.Code(), tc.wantCode)
+			}
+			if diff := cmp.Diff(tc.wantMD, md); diff != "" {
+				t.Errorf("extractMetadata(%v) metadata mismatch (-want +got):\n%s", tc.err, diff)
+			}
+		})
+	}
 }
 
 // When the server doesn't respond with keep alive pings,
