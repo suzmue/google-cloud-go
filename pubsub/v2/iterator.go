@@ -1251,43 +1251,70 @@ func extractMetadata(err error) (*status.Status, map[string]string) {
 // are used to complete the AckResults in `ackResMap` (with a success
 // or error) or to return requests for further retries.
 // This function returns two maps of ackID to ack results, one for completed results and the other for ones to retry.
-// Logic is derived from python-pubsub: https://github.com/googleapis/python-pubsub/blob/main/google/cloud/pubsub_v1/subscriber/_protocol/streaming_pull_manager.py#L161-L220
 func processResults(errorStatus *status.Status, ackResMap map[string]*AckResult, errorsByAckID map[string]string) (map[string]*AckResult, map[string]*AckResult) {
 	completedResults := make(map[string]*AckResult)
 	retryResults := make(map[string]*AckResult)
-	for ackID, ar := range ackResMap {
-		// Handle special errors returned for ack/modack RPCs via the ErrorInfo
-		// sidecar metadata when exactly-once delivery is enabled.
-		if errAckID, ok := errorsByAckID[ackID]; ok {
-			if strings.HasPrefix(errAckID, transientErrStringPrefix) {
-				retryResults[ackID] = ar
-			} else {
-				if errAckID == permanentInvalidAckErrString {
-					ipubsub.SetAckResult(ar, AcknowledgeStatusInvalidAckID, errors.New(errAckID))
+
+	// Check whether errorsByAckID contains per-ackID errors for this batch.
+	// On partial-batch EOD failures, Pub/Sub commits valid ackIDs and omits
+	// them from ErrorInfo metadata even though errorStatus is non-OK.
+	hasPerAckIDErrors := false
+	if len(errorsByAckID) > 0 {
+		for ackID := range ackResMap {
+			if _, ok := errorsByAckID[ackID]; ok {
+				hasPerAckIDErrors = true
+				break
+			}
+		}
+	}
+
+	if hasPerAckIDErrors {
+		for ackID, ar := range ackResMap {
+			if errAckID, ok := errorsByAckID[ackID]; ok {
+				if strings.HasPrefix(errAckID, transientErrStringPrefix) {
+					retryResults[ackID] = ar
 				} else {
-					ipubsub.SetAckResult(ar, AcknowledgeStatusOther, errors.New(errAckID))
+					if ar != nil {
+						if errAckID == permanentInvalidAckErrString {
+							ipubsub.SetAckResult(ar, AcknowledgeStatusInvalidAckID, errors.New(errAckID))
+						} else {
+							ipubsub.SetAckResult(ar, AcknowledgeStatusOther, errors.New(errAckID))
+						}
+					}
+					completedResults[ackID] = ar
+				}
+			} else {
+				// Omitted from per-ackID ErrorInfo metadata: succeeded on the server.
+				if ar != nil {
+					ipubsub.SetAckResult(ar, AcknowledgeStatusSuccess, nil)
 				}
 				completedResults[ackID] = ar
 			}
-		} else if errorStatus != nil && contains(errorStatus.Code(), exactlyOnceDeliveryTemporaryRetryErrors) {
+		}
+		return completedResults, retryResults
+	}
+
+	for ackID, ar := range ackResMap {
+		if errorStatus != nil && contains(errorStatus.Code(), exactlyOnceDeliveryTemporaryRetryErrors) {
 			retryResults[ackID] = ar
 		} else if errorStatus != nil {
 			// Other gRPC errors are not retried.
-			switch errorStatus.Code() {
-			case codes.PermissionDenied:
-				ipubsub.SetAckResult(ar, AcknowledgeStatusPermissionDenied, errorStatus.Err())
-			case codes.FailedPrecondition:
-				ipubsub.SetAckResult(ar, AcknowledgeStatusFailedPrecondition, errorStatus.Err())
-			default:
-				ipubsub.SetAckResult(ar, AcknowledgeStatusOther, errorStatus.Err())
+			if ar != nil {
+				switch errorStatus.Code() {
+				case codes.PermissionDenied:
+					ipubsub.SetAckResult(ar, AcknowledgeStatusPermissionDenied, errorStatus.Err())
+				case codes.FailedPrecondition:
+					ipubsub.SetAckResult(ar, AcknowledgeStatusFailedPrecondition, errorStatus.Err())
+				default:
+					ipubsub.SetAckResult(ar, AcknowledgeStatusOther, errorStatus.Err())
+				}
 			}
 			completedResults[ackID] = ar
-		} else if ar != nil {
-			// Since no error occurred, requests with AckResults are completed successfully.
-			ipubsub.SetAckResult(ar, AcknowledgeStatusSuccess, nil)
-			completedResults[ackID] = ar
 		} else {
-			// All other requests are considered completed.
+			// Since no error occurred, requests with AckResults are completed successfully.
+			if ar != nil {
+				ipubsub.SetAckResult(ar, AcknowledgeStatusSuccess, nil)
+			}
 			completedResults[ackID] = ar
 		}
 	}

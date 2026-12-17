@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -30,10 +31,12 @@ import (
 	pb "cloud.google.com/go/pubsub/v2/apiv1/pubsubpb"
 	"cloud.google.com/go/pubsub/v2/pstest"
 	"google.golang.org/api/option"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/emptypb"
 	"google.golang.org/protobuf/types/known/fieldmaskpb"
 )
 
@@ -607,6 +610,28 @@ func compareCompletedRetryLengths(t *testing.T, completed, retry map[string]*Ack
 func TestExactlyOnceProcessRequests(t *testing.T) {
 	ctx := context.Background()
 
+	assertAckResult := func(t *testing.T, id string, ar *AckResult, wantStatus AcknowledgeStatus, wantErr bool) {
+		t.Helper()
+		s, err := ar.Get(ctx)
+		if (err != nil) != wantErr {
+			t.Errorf("%s: AckResult err = %v, wantErr = %v", id, err, wantErr)
+		}
+		if s != wantStatus {
+			t.Errorf("%s: AckResult status = %v, want %v", id, s, wantStatus)
+		}
+	}
+	assertPendingRetry := func(t *testing.T, id string, ar *AckResult, retry map[string]*AckResult) {
+		t.Helper()
+		if _, ok := retry[id]; !ok {
+			t.Errorf("%s: retry = %v, want key %q", id, retry, id)
+		}
+		select {
+		case <-ar.Ready():
+			t.Errorf("%s: AckResult should not be ready yet", id)
+		default:
+		}
+	}
+
 	t.Run("NoResults", func(t *testing.T) {
 		// If the ackResMap is nil, then the resulting slices should be empty.
 		// nil maps here behave the same as if they were empty maps.
@@ -745,45 +770,73 @@ func TestExactlyOnceProcessRequests(t *testing.T) {
 	})
 
 	t.Run("MixedSuccessFailureAcks", func(t *testing.T) {
-		r1 := ipubsub.NewAckResult()
-		r2 := ipubsub.NewAckResult()
-		r3 := ipubsub.NewAckResult()
-		ackReqMap := map[string]*AckResult{
-			"ackID1": r1,
-			"ackID2": r2,
-			"ackID3": r3,
+		for _, tc := range []struct {
+			name string
+			st   *status.Status
+		}{
+			{"NilStatus", nil},
+			{"InvalidArgument", status.New(codes.InvalidArgument, "some ack IDs invalid")},
+			{"Unavailable", status.New(codes.Unavailable, "temporary failure")},
+			{"Internal", status.New(codes.Internal, "internal failure")},
+			{"FailedPrecondition", status.New(codes.FailedPrecondition, "failed precondition")},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				r1, r2, r3 := ipubsub.NewAckResult(), ipubsub.NewAckResult(), ipubsub.NewAckResult()
+				completed, retry := processResults(tc.st, map[string]*AckResult{
+					"ackID1": r1, "ackID2": r2, "ackID3": r3,
+				}, map[string]string{
+					"ackID1": permanentInvalidAckErrString,
+					"ackID2": transientErrStringPrefix + "_FAILURE",
+				})
+				compareCompletedRetryLengths(t, completed, retry, 2, 1)
+				assertAckResult(t, "ackID1", r1, AcknowledgeStatusInvalidAckID, true)
+				assertPendingRetry(t, "ackID2", r2, retry)
+				assertAckResult(t, "ackID3", r3, AcknowledgeStatusSuccess, false)
+			})
 		}
-		errorsMap := map[string]string{
-			"ackID1": permanentInvalidAckErrString,
-			"ackID2": transientErrStringPrefix + "_FAILURE",
-		}
-		completed, retry := processResults(nil, ackReqMap, errorsMap)
+	})
+
+	t.Run("PartialTransientFailureWithRetryableStatus", func(t *testing.T) {
+		r1, r2, r3 := ipubsub.NewAckResult(), ipubsub.NewAckResult(), ipubsub.NewAckResult()
+		completed, retry := processResults(
+			status.New(codes.Unavailable, "temporary failure"),
+			map[string]*AckResult{"ackID1": r1, "ackID2": r2, "ackID3": r3},
+			map[string]string{"ackID2": "TRANSIENT_FAILURE_ACK_ID"},
+		)
 		compareCompletedRetryLengths(t, completed, retry, 2, 1)
-		// message with ackID "ackID1" fails
-		s, err := r1.Get(ctx)
-		if err == nil {
-			t.Error("r1: AckResult err: got nil, want err")
-		}
-		if s != AcknowledgeStatusInvalidAckID {
-			t.Errorf("r1: got %v, want AcknowledgeInvalidAckID", s)
-		}
+		assertAckResult(t, "ackID1", r1, AcknowledgeStatusSuccess, false)
+		assertPendingRetry(t, "ackID2", r2, retry)
+		assertAckResult(t, "ackID3", r3, AcknowledgeStatusSuccess, false)
+	})
 
-		// message with ackID "ackID2" is to be retried
-		ctx2, cancel := context.WithTimeout(ctx, 2*time.Second)
-		defer cancel()
-		_, err = r2.Get(ctx2)
-		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Errorf("r2: AckResult.Get should timeout, got: %v", err)
-		}
+	t.Run("UnrelatedMetadataFallsBackToBatchError", func(t *testing.T) {
+		r1, r2 := ipubsub.NewAckResult(), ipubsub.NewAckResult()
+		completed, retry := processResults(
+			status.New(codes.PermissionDenied, "permission denied"),
+			map[string]*AckResult{"ackID1": r1, "ackID2": r2},
+			map[string]string{"service": "pubsub.googleapis.com", "consumer": "projects/123456"},
+		)
+		compareCompletedRetryLengths(t, completed, retry, 2, 0)
+		assertAckResult(t, "ackID1", r1, AcknowledgeStatusPermissionDenied, true)
+		assertAckResult(t, "ackID2", r2, AcknowledgeStatusPermissionDenied, true)
+	})
 
-		// message with ackID "ackID3" succeeds
-		s, err = r3.Get(ctx)
-		if err != nil {
-			t.Errorf("r3: AckResult err: got %v, want nil\n", err)
-		}
-		if s != AcknowledgeStatusSuccess {
-			t.Errorf("r3: got %v, want AcknowledgeStatusSuccess", s)
-		}
+	t.Run("UnrelatedMetadataWithRetryableStatusRetriesAll", func(t *testing.T) {
+		completed, retry := processResults(
+			status.New(codes.Unavailable, "unavailable"),
+			map[string]*AckResult{"ackID1": ipubsub.NewAckResult(), "ackID2": ipubsub.NewAckResult()},
+			map[string]string{"service": "pubsub.googleapis.com"},
+		)
+		compareCompletedRetryLengths(t, completed, retry, 0, 2)
+	})
+
+	t.Run("PartialFailureNilAckResults", func(t *testing.T) {
+		completed, retry := processResults(
+			status.New(codes.InvalidArgument, "partial failure"),
+			map[string]*AckResult{"ackID1": nil, "ackID2": nil, "ackID3": nil},
+			map[string]string{"ackID1": permanentInvalidAckErrString, "ackID2": "TRANSIENT_FAILURE_ACK_ID"},
+		)
+		compareCompletedRetryLengths(t, completed, retry, 2, 1)
 	})
 
 	t.Run("RetriableErrorStatusReturnsRequestForRetrying", func(t *testing.T) {
@@ -797,6 +850,104 @@ func TestExactlyOnceProcessRequests(t *testing.T) {
 			compareCompletedRetryLengths(t, completed, retry, 0, 1)
 		}
 	})
+}
+
+type partialAckReactor struct {
+	mu       sync.Mutex
+	requests [][]string
+}
+
+func (r *partialAckReactor) React(req any) (bool, any, error) {
+	ackReq := req.(*pb.AcknowledgeRequest)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	ids := slices.Clone(ackReq.AckIds)
+	slices.Sort(ids)
+	r.requests = append(r.requests, ids)
+
+	if len(r.requests) == 1 {
+		st, err := status.New(codes.InvalidArgument, "partial ack failure").WithDetails(&errdetails.ErrorInfo{
+			Reason: "EXACTLY_ONCE_ACKID_FAILURE",
+			Domain: "pubsub.googleapis.com",
+			Metadata: map[string]string{
+				"ack-permanent": permanentInvalidAckErrString,
+				"ack-transient": "TRANSIENT_FAILURE_UNORDERED_ACK_ID",
+			},
+		})
+		if err != nil {
+			return true, nil, err
+		}
+		return true, &emptypb.Empty{}, st.Err()
+	}
+	return true, &emptypb.Empty{}, nil
+}
+
+func TestIterator_ExactlyOnceAckPartialFailure(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	reactor := &partialAckReactor{}
+	srv := pstest.NewServer(pstest.ServerReactorOption{
+		FuncName: "Acknowledge",
+		Reactor:  reactor,
+	})
+	defer srv.Close()
+
+	client, err := NewClient(ctx, projName,
+		option.WithEndpoint(srv.Addr),
+		option.WithoutAuthentication(),
+		option.WithTelemetryDisabled(),
+		option.WithGRPCDialOption(grpc.WithTransportCredentials(insecure.NewCredentials())))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	iter := &messageIterator{
+		ctx:                       ctx,
+		subc:                      client.SubscriptionAdminClient,
+		subName:                   fullyQualifiedSubName,
+		enableExactlyOnceDelivery: true,
+	}
+
+	rOK := ipubsub.NewAckResult()
+	rPerm := ipubsub.NewAckResult()
+	rTrans := ipubsub.NewAckResult()
+
+	iter.sendAck(map[string]*AckResult{
+		"ack-ok":        rOK,
+		"ack-permanent": rPerm,
+		"ack-transient": rTrans,
+	})
+
+	// Succeeded and permanent-error AckResults should resolve immediately on the first RPC.
+	if s, err := rOK.Get(ctx); err != nil || s != AcknowledgeStatusSuccess {
+		t.Errorf("ack-ok: got (%v, %v), want (%v, nil)", s, err, AcknowledgeStatusSuccess)
+	}
+	if s, err := rPerm.Get(ctx); err == nil || s != AcknowledgeStatusInvalidAckID {
+		t.Errorf("ack-permanent: got (%v, %v), want (%v, non-nil)", s, err, AcknowledgeStatusInvalidAckID)
+	}
+
+	// Transient-error AckResult should succeed after retryAcks retries only that ID.
+	if s, err := rTrans.Get(ctx); err != nil || s != AcknowledgeStatusSuccess {
+		t.Errorf("ack-transient: got (%v, %v), want (%v, nil)", s, err, AcknowledgeStatusSuccess)
+	}
+
+	reactor.mu.Lock()
+	defer reactor.mu.Unlock()
+	if len(reactor.requests) != 2 {
+		t.Fatalf("Acknowledge call count got %d, want 2: %v", len(reactor.requests), reactor.requests)
+	}
+	wantInitial := []string{"ack-ok", "ack-permanent", "ack-transient"}
+	if !slices.Equal(reactor.requests[0], wantInitial) {
+		t.Errorf("initial Acknowledge AckIds got %v, want %v", reactor.requests[0], wantInitial)
+	}
+	wantRetry := []string{"ack-transient"}
+	if !slices.Equal(reactor.requests[1], wantRetry) {
+		t.Errorf("retry Acknowledge AckIds got %v, want %v", reactor.requests[1], wantRetry)
+	}
 }
 
 // When the server doesn't respond with keep alive pings,
